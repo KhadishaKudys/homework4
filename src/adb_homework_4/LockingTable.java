@@ -92,8 +92,31 @@ public class LockingTable {
 	/** Table lock for serial execution. */
 	private final Semaphore table_lock = new Semaphore(1, true);//only one Table can access, FIFO guarantee.
 	long TIME_OUT = 5;//seconds
-	
+
+	public enum Strategy { BASELINE, OLDER_FIRST, YOUNGER_FIRST }
+	final Strategy strategy;
+	private final Transaction[] readOwner, writeOwner;
+	private final int[] lockWaiters;
+	private long nextTimestamp = 0;
+	private int wounds = 0;
+	private long writerStart;
+	Reader reader;
+
 	public LockingTable(final int isolation_level){
+		this(isolation_level, Strategy.BASELINE, 5*THOUSAND*THOUSAND);
+	}
+
+	public LockingTable(final int isolation_level, Strategy strategy, int rows){
+		if(numTasks < 1 || numQueriesPerTask < 1 || numQueriesPerTask > rows)
+			throw new IllegalArgumentException("Invalid workload");
+		if(strategy != Strategy.BASELINE && isolation_level != READ_COMMITED && isolation_level != REPEATABLE_READ)
+			throw new IllegalArgumentException("Timestamp protocol requires row locks");
+		this.numTuples = rows;
+		this.strategy = strategy;
+		this.readOwner = strategy == Strategy.BASELINE ? null : new Transaction[rows];
+		this.writeOwner = strategy == Strategy.BASELINE ? null : new Transaction[rows];
+		this.lockWaiters = strategy == Strategy.BASELINE ? null : new int[rows];
+
 		System.out.println("Creating Table with isolation level "+LOCK_LEVEL_NAMES[isolation_level] +" with "+numTuples+" tuples");
 		this.isolationLevel = isolation_level;
 		this.tasksFinished 	= new AtomicInteger(0);
@@ -118,7 +141,7 @@ public class LockingTable {
 	void startWriters(ThreadPoolExecutor executor) {
 		//create them
 		for(int i=0;i<numTasks;i++) {
-			myWriter[i] = new Writer(i, this); 
+			if(myWriter[i] == null) myWriter[i] = new Writer(i, this);
 		}
 	
 		//start them
@@ -140,17 +163,19 @@ public class LockingTable {
 			System.out.println("Not running writers");
 		}		
 		//Execute tasks
-		ThreadPoolExecutor executor = 
-				  (ThreadPoolExecutor) Executors.newFixedThreadPool(numTasks);
-		
-		if(runReader) {
-			Reader r = new Reader(this);   
-			executor.execute((Runnable) r);
+		ThreadPoolExecutor executor =
+				  (ThreadPoolExecutor) Executors.newFixedThreadPool(numTasks + (runReader ? 1 : 0));
+
+		for(int i=0;i<numTasks;i++) if(myWriter[i] == null) myWriter[i] = new Writer(i, this);
+		writerStart = System.nanoTime();
+		if(runReader && runWriter) {
+			reader = new Reader(this);
+			executor.execute(reader);
 		}
 		
 		if(runWriter) {
 			startWriters(executor);
-		}
+		}else executor.shutdown();
 		
 		double start, stop;
 		start = System.currentTimeMillis();
@@ -165,6 +190,8 @@ public class LockingTable {
 		}
 		stop = System.currentTimeMillis();
 		System.out.println("[DONE] Task execution after roughly "+(stop-start)+" ms finished: "+tasksFinished+" of "+numTasks);
+		System.out.println("WOUNDS=" + wounds);
+		if(strategy != Strategy.BASELINE) System.out.println("LOCKS_CLEAN=" + locksClean());
 	}
 	
 	public static void main(String[] args){
@@ -177,7 +204,13 @@ public class LockingTable {
 		LockingTable.numTasks = 10;// On my machine 10 tasks is enough plenty of deadlocks for REPEATABLE_READ isolation level. XXX-set it before creating LockingTable
 		
 		//Create DB
-		LockingTable b = new LockingTable(isolation_level);
+		if(args.length > 0) isolation_level = Integer.parseInt(args[0]);
+		Strategy strategy = args.length > 1 ? Strategy.valueOf(args[1]) : Strategy.BASELINE;
+		if(args.length > 2) numTasks = Integer.parseInt(args[2]);
+		if(args.length > 3) numQueriesPerTask = Integer.parseInt(args[3]);
+		int rows = args.length > 4 ? Integer.parseInt(args[4]) : 5*THOUSAND*THOUSAND;
+		LockingTable b = new LockingTable(isolation_level, strategy, rows);
+		if(args.length > 5) b.runReader = Boolean.parseBoolean(args[5]);
 
 		//Parameters relevant for experimentation
 		//b.run_reader = false;//set it to true if you want only writers to start.
@@ -211,7 +244,7 @@ public class LockingTable {
 		try {
 			Thread.sleep(ADDITIONAL_WRITE_COST);
 		} catch (InterruptedException e) {
-			e.printStackTrace();
+			Thread.currentThread().interrupt();
 		}
 		return beforeImage;
 	}
@@ -244,6 +277,10 @@ public class LockingTable {
 	 * @param tid
 	 */
 	public void getReadLock(final int tid, Transaction t){
+		if(strategy != Strategy.BASELINE) {
+			getTimestampLock(tid, t, false);
+			return;
+		}
 		//try as long as we get this permit nd report every time_out second that I am still waiting
 		try {
 			while(!this.rowLocks[tid].tryAcquire(TIME_OUT, java.util.concurrent.TimeUnit.SECONDS)) {
@@ -251,7 +288,12 @@ public class LockingTable {
 			}
 			t.readLockGranted(tid);
 		} catch (InterruptedException e) {
-			e.printStackTrace();
+//			if(strategy != Strategy.BASELINE) {
+//				getTimestampLock(tid, t, false);
+//				return;
+//			}
+			Thread.currentThread().interrupt();
+			throw new Transaction.AbortException();
 		}
 	}
 	
@@ -261,13 +303,18 @@ public class LockingTable {
 	 * @param tid
 	 */
 	public void getWriteLock(final int tid,  Transaction t){
+		if(strategy != Strategy.BASELINE) {
+			getTimestampLock(tid, t, true);
+			return;
+		}
 		try {
 			while(!this.rowLocks[tid].tryAcquire(numTasks,TIME_OUT, java.util.concurrent.TimeUnit.SECONDS)) {
-				System.out.println(t.toString()+" Waiting for write lock of tuple "+tid+ " Deadlock?");
+				System.out.println(t.toString()+" Waiting for write lock of tuple "+tid+ " Deadlock? held="+t.myWriteLocks());
 			}
 			t.writeLockGranted(tid);
 		} catch (InterruptedException e) {
-			e.printStackTrace();
+			Thread.currentThread().interrupt();
+			throw new Transaction.AbortException();
 		}
 	}
 	
@@ -276,7 +323,14 @@ public class LockingTable {
 	 * @param tid
 	 */
 	public void releaseReadLock(final int tid){
-		this.rowLocks[tid].release();
+		if(strategy == Strategy.BASELINE) this.rowLocks[tid].release();
+		else throw new IllegalStateException("Timestamp mode requires the lock owner");
+	}
+
+	public void releaseReadLock(final int tid, Transaction owner){
+		if(strategy == Strategy.BASELINE) releaseReadLock(tid);
+		else releaseTimestampLock(tid, owner, false);
+		owner.readLockReleased(tid);
 	}
 	
 	/**
@@ -284,7 +338,105 @@ public class LockingTable {
 	 * @param tid
 	 */
 	public void releaseWriteLock(final int tid){
-		this.rowLocks[tid].release(numTasks);
+		if(strategy == Strategy.BASELINE) this.rowLocks[tid].release(numTasks);
+		else throw new IllegalStateException("Timestamp mode requires the lock owner");
+	}
+
+	public void releaseWriteLock(final int tid, Transaction owner){
+		if(strategy == Strategy.BASELINE) releaseWriteLock(tid);
+		else releaseTimestampLock(tid, owner, true);
+	}
+
+	// Task 2: transaction lifecycle and cooperative cancellation.
+	synchronized void beginTransaction(Transaction t) {
+		t.begin_of_transaction();
+		if(t.timestamp < 0) t.timestamp = ++nextTimestamp;
+		t.active = true;
+	}
+
+	synchronized void finishTransaction(Transaction t) {
+		t.checkAbort(); // atomic with a potential cancellation request
+		if(t instanceof Writer) ((Writer)t).comitted.set(true);
+		t.active = false;
+		t.timestamp = -1;
+	}
+
+	// The requesting thread never performs the victim's rollback.
+	public synchronized boolean requestAbort(Transaction t) {
+		if(!t.active || !t.abortRequested.compareAndSet(false, true)) return false;
+		notifyAll(); // wake a victim blocked on a row lock
+		return true;
+	}
+
+	synchronized void rolledBack(Transaction t) {
+		t.active = false;
+		t.isRolledBack.set(true);
+		t.aborts++;
+		notifyAll();
+	}
+
+	private boolean preferred(Transaction requester, Transaction owner) {
+		return strategy == Strategy.OLDER_FIRST ? requester.timestamp < owner.timestamp
+				: requester.timestamp > owner.timestamp;
+	}
+
+	private void wound(Transaction requester, Transaction owner) {
+		if(owner != null && owner != requester && owner.active && preferred(requester, owner))
+			if(requestAbort(owner)) wounds++;
+	}
+
+	private synchronized void getTimestampLock(int tid, Transaction t, boolean write) {
+		int permits = write ? numTasks : 1;
+		while(true) {
+			t.checkAbort();
+			if(rowLocks[tid].tryAcquire(permits)) {
+				if(write) {
+					writeOwner[tid] = t;
+					t.writeLockGranted(tid);
+				}else {
+					readOwner[tid] = t; // the homework has exactly one Reader
+					t.readLockGranted(tid);
+				}
+				return;
+			}
+			wound(t, writeOwner[tid]);
+			if(write) wound(t, readOwner[tid]);
+			// If a lower-priority owner was wounded, it rolls back at its
+			// next safe point. Otherwise we wait for the higher-priority owner.
+			lockWaiters[tid]++;
+			try {
+				wait(); // releases this monitor; no lock is acquired while sleeping
+			}catch(InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new Transaction.AbortException();
+			}finally {
+				lockWaiters[tid]--;
+			}
+		}
+	}
+
+	private synchronized void releaseTimestampLock(int tid, Transaction t, boolean write) {
+		Transaction[] owners = write ? writeOwner : readOwner;
+		if(owners[tid] != t) throw new IllegalStateException("Lock released by non-owner");
+		owners[tid] = null;
+		rowLocks[tid].release(write ? numTasks : 1);
+		if(lockWaiters[tid] > 0) notifyAll();
+	}
+
+	synchronized boolean locksClean() {
+		for(int i=0;i<numTuples;i++) {
+			if(rowLocks[i].availablePermits()!=numTasks) return false;
+			if(strategy != Strategy.BASELINE &&
+					(readOwner[i]!=null || writeOwner[i]!=null || lockWaiters[i]!=0)) return false;
+		}
+		return true;
+	}
+
+	void writerFinished(int task, int aborts) {
+		int done = tasksFinished.incrementAndGet();
+		// Print timing separately from the Reader's last scan.
+		if(done == numTasks) System.out.println("WRITER_TIME_MS=" + (System.nanoTime()-writerStart)/1_000_000);
+		System.out.println("Done task "+task+". I am finisher number "+done+"; aborts="+aborts);
 	}
 	
 	//You can play with these functions, but be careful. 
