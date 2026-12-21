@@ -118,7 +118,7 @@ public class Writer extends Transaction  {
 		}
 		table.finishTransaction(this);	// Needs to done before first lock is released
 		for(int tid : ids_to_update) {
-			table.releaseWriteLock(tid);
+			table.releaseWriteLock(tid, this);
 		}
 		myWriteLocks.clear();
 		beforeImages.clear();
@@ -140,19 +140,25 @@ public class Writer extends Transaction  {
 
 	@Override
 	public boolean rollback() {
-		if(isRolledBack() || comitted.get()) return false;
-		// Only this transaction's own thread calls rollback. The before image
-		// of every completed update is recorded before checking for cancellation.
-		for(int i=0;i<beforeImages.size();i++) {
-			this.table.restoreOldTupleValues(beforeImages.get(i), myWriteLocks.get(i));
+		if (isRolledBack() || comitted.get()) return false;
+
+		for (int i = 0; i < beforeImages.size(); i++) {
+			this.table.restoreOldTupleValues(
+					beforeImages.get(i), myWriteLocks.get(i)
+			);
 		}
-		// An acquired lock may not yet have a before image; still release it.
-		for(int tid : myWriteLocks) this.table.releaseWriteLock(tid, this);
+
+		for (int tid : myWriteLocks)
+			this.table.releaseWriteLock(tid, this);
+
 		myWriteLocks.clear();
 		beforeImages.clear();
-		while(!myReadLocks.isEmpty())
+
+		while (!myReadLocks.isEmpty())
 			this.table.releaseReadLock(nextReadLockToRelease(), this);
+
 		table.rolledBack(this);
 		return true;
 	}
+
 }

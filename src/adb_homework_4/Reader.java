@@ -109,14 +109,14 @@ public class Reader extends Transaction {
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			check_query_1(tid);
-			table.releaseReadLock(tid);
+			table.releaseReadLock(tid, this);
 		}
 		
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			check_query_2(tid);
-			table.releaseReadLock(tid);
+			table.releaseReadLock(tid, this);
 		}
 	}
 
@@ -130,7 +130,7 @@ public class Reader extends Transaction {
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			check_query_2(tid);
-			table.releaseReadLock(tid);
+			table.releaseReadLock(tid, this);
 		}
 	}
 
