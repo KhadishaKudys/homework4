@@ -110,16 +110,52 @@ public class Writer extends Transaction  {
 	}
 
 	void update_read_commited() {
-		for(int tid : ids_to_update) {
-			table.getWriteLock(tid, this);
+		// 1: Acquire all write locks and keep trying until successful
+		while (true) {
 			checkAbort();
-			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
-			beforeImages.add(table.update(tid,task,new_value));
+			boolean allLocksAcquired = true;
+
+			for (int tid : ids_to_update) {
+				if (!table.tryGetWriteLock(tid, this)) {
+					allLocksAcquired = false;
+					break;
+				}
+			}
+
+			if (allLocksAcquired) {
+				break;
+			}
+
+			// 2: If any lock is unavailable, release all acquired locks, wait, and try again.
+			for (int tid : new ArrayList<>(myWriteLocks)) {
+				table.releaseWriteLock(tid, this);
+			}
+			myWriteLocks.clear();
+
+			// Backoff mechanic to wait before retrying
+			try {
+				Thread.sleep(100);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new Transaction.AbortException();
+			}
 		}
-		table.finishTransaction(this);	// Needs to done before first lock is released
-		for(int tid : ids_to_update) {
-			table.releaseWriteLock(tid);
+
+		// 3: Once all locks are acquired, set updated value
+		for (int tid : ids_to_update) {
+			checkAbort();
+
+			double new_value = table.rand.nextDouble() * table.maxValue;
+			beforeImages.add(table.update(tid, task, new_value));
 		}
+
+		// 3: Mark finished, release all write locks, and clear the saved old values
+		table.finishTransaction(this);
+
+		for (int tid : ids_to_update) {
+			table.releaseWriteLock(tid, this);
+		}
+
 		myWriteLocks.clear();
 		beforeImages.clear();
 	}
