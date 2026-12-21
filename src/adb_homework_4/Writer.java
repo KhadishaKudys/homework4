@@ -28,6 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Writer extends Transaction  {
 	final int task;
+
+	private static final long WAIT_TIME_MS =
+			Long.parseLong(System.getenv().getOrDefault("WAIT_TIME_MS", "100"));
 	/**
 	 * Contains the id's of the tuples that shall be updated.
 	 * (1) The id's must not be ordered. 
@@ -134,7 +137,7 @@ public class Writer extends Transaction  {
 
 			// Backoff mechanic to wait before retrying
 			try {
-				Thread.sleep(100);
+				Thread.sleep(WAIT_TIME_MS);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				throw new Transaction.AbortException();
