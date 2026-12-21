@@ -2,193 +2,165 @@ package adb_homework_4;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * This is simply a task attempting to hold many write locks for long time and updating major parts of the database.
+ * Writer transaction using 2-phase locking with deadlock detection (wait-for graph).
  * @author Martin Schaeler martin.schaeler@kit.edu
- *
- *# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in
-# all copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-# THE SOFTWARE.
  */
-public class Writer extends Transaction  {
+public class Writer extends Transaction {
 	final int task;
-	/**
-	 * Contains the id's of the tuples that shall be updated.
-	 * (1) The id's must not be ordered. 
-	 * (2) The id's must not contain duplicates. Otherwise, we will lock the table multiple times.
-	 */
 	final int[] ids_to_update;
-	/** Indicates whether the results of this transaction should be visible already. Is only used for checking by the reader.*/
-	final public AtomicBoolean comitted = new AtomicBoolean(false); 
+	final public AtomicBoolean comitted = new AtomicBoolean(false);
 	final LockingTable table;
-	final ArrayList<double[]> beforeImages= new ArrayList<double[]>();
-	
-	/**
-	 * 
-	 * @param id - some unique id
-	 * @param t  - which table to we write to?
-	 */
-	public Writer(int id, LockingTable t){
-		this.task  = id;
+	final ArrayList<double[]> beforeImages = new ArrayList<double[]>();
+
+	// Wait-for graph
+	static final int READER = -1;
+	static final ConcurrentHashMap<Integer, Integer> owner = new ConcurrentHashMap<>();   // row -> writer
+	static final ConcurrentHashMap<Integer, Integer> waiting = new ConcurrentHashMap<>(); // tx -> row
+
+	public Writer(int id, LockingTable t) {
+		this.task = id;
 		this.table = t;
 		this.ids_to_update = new int[LockingTable.numQueriesPerTask];
 		Arrays.fill(ids_to_update, -1);
 		getTuplesForUpdate();
 	}
-	
-	/**
-	 * (1) The id's must not be ordered. 
-	 * (2) The id's must not contain duplicates. Otherwise, we will lock the table multiple times.
-	 */
+
+
 	private void getTuplesForUpdate() {
-		for(int q=0;q<ids_to_update.length;q++) { 
+		for (int q = 0; q < ids_to_update.length; q++) {
 			int id;
-			while(contains((id = table.rand.nextInt(table.numTuples)),this.ids_to_update));
+			while (contains((id = table.rand.nextInt(table.numTuples)), this.ids_to_update));
 			ids_to_update[q] = id;
 		}
 	}
 
 	private boolean contains(int id, int[] array) {
-		for(int v : array ) {
-			if(v==id) {
-				return true;
-			}
-		}
+		for (int v : array) if (v == id) return true;
 		return false;
 	}
 
 	@Override
 	public void run() {
-		if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
-			table.getTableLock();		// (1) Exclusively lock the table
-			update();					// (2) Do the work
-			comitted.set(true);			// Needs to done before the locks are released
-			table.releaseTableLock();	// (3) Release the exclusive lock
-		}else if(table.isolationLevel == LockingTable.REPEATABLE_READ ||
-				table.isolationLevel == LockingTable.READ_COMMITED) {
-			// Task 2: retry the same logical transaction after a wound.
-			while(true) {
-				table.beginTransaction(this);
-				try {
-					if(table.isolationLevel == LockingTable.REPEATABLE_READ) update_repeatable_read();
-					else update_read_commited();
-					break;
-				}catch(Transaction.AbortException e) {
-					rollback();
-					if(Thread.currentThread().isInterrupted()) return;
-				}
-			}
-		}else if(table.isolationLevel == LockingTable.READ_UN_COMMITED) {
+		if (table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
+			table.getTableLock();
 			update();
 			comitted.set(true);
-		}else{
-			System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
-			return;
-		}
-		
-		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet());
-	}
-
-	void update_repeatable_read() {
-		update_read_commited();
-	}
-
-	void update_read_commited() {
-		// 1: Acquire all write locks and keep trying until successful
-		while (true) {
-			checkAbort();
-			boolean allLocksAcquired = true;
-
-			for (int tid : ids_to_update) {
-				if (!table.tryGetWriteLock(tid, this)) {
-					allLocksAcquired = false;
-					break;
+			table.releaseTableLock();
+		} else if (table.isolationLevel == LockingTable.REPEATABLE_READ
+				|| table.isolationLevel == LockingTable.READ_COMMITED) {
+			int attempt = 0;
+			while (true) {
+				table.beginTransaction(this);
+				if (tryTransaction()) break;
+				undo();
+				attempt++;
+				try {
+					Thread.sleep(Math.min(500L, 20L * attempt)); // backoff
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return;
 				}
 			}
+		} else {
+			update();
+			comitted.set(true);
+		}
+		System.out.println("Done task " + task + ". I am finisher number " + table.tasksFinished.incrementAndGet());
+	}
 
-			if (allLocksAcquired) {
-				break;
+	/** Returns false if chosen as deadlock victim or interrupted. */
+	private boolean tryTransaction() {
+		for (int tid : ids_to_update) {
+			if (!lock(tid)) return false;
+			double value = table.rand.nextDouble() * table.maxValue;
+			beforeImages.add(table.update(tid, task, value));
+		}
+		table.finishTransaction(this); // commit
+		releaseAll();
+		return true;
+	}
+
+	private boolean lock(int tid) {
+		waiting.put(task, tid);
+		int tries = 0;
+		while (!table.tryGetWriteLock(tid, this)) {
+			if (++tries % 10 == 0 && isVictim()) {
+				System.out.println("DEADLOCK: aborting task " + task);
+				waiting.remove(task);
+				return false;
 			}
-
-			// 2: If any lock is unavailable, release all acquired locks, wait, and try again.
-			for (int tid : new ArrayList<>(myWriteLocks)) {
-				table.releaseWriteLock(tid, this);
-			}
-			myWriteLocks.clear();
-
-			// Backoff mechanic to wait before retrying
 			try {
-				Thread.sleep(100);
+				Thread.sleep(5);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new Transaction.AbortException();
+				waiting.remove(task);
+				return false;
 			}
 		}
+		owner.put(tid, task);
+		waiting.remove(task);
+		return true;
+	}
 
-		// 3: Once all locks are acquired, set updated value
-		for (int tid : ids_to_update) {
-			checkAbort();
-
-			double new_value = table.rand.nextDouble() * table.maxValue;
-			beforeImages.add(table.update(tid, task, new_value));
+	/** Are we in a cycle, and are we the youngest writer in it? */
+	private boolean isVictim() {
+		Set<Integer> seen = new HashSet<>();
+		int current = task;
+		int youngest = task;
+		while (true) {
+			Integer row = waiting.get(current);
+			if (row == null) return false;
+			Integer next = owner.get(row);
+			if (next == null) {
+				if (current == READER) return false;
+				next = READER; // no writer holds it, so the Reader does
+			}
+			if (next == task) return youngest == task;
+			if (!seen.add(next)) return false;
+			youngest = Math.max(youngest, next);
+			current = next;
 		}
+	}
 
-		// 3: Mark finished, release all write locks, and clear the saved old values
-		table.finishTransaction(this);
-
-		for (int tid : ids_to_update) {
+	private void releaseAll() {
+		for (int tid : myWriteLocks) {
+			owner.remove(tid);
 			table.releaseWriteLock(tid, this);
 		}
-
 		myWriteLocks.clear();
 		beforeImages.clear();
 	}
-	
-	/**
-	 * Called if table.isolationLevel == LockingTable.USE_TABLE_LOCKS (after getting the table lock), or in case no locks are use at all (table.isolationLevel == LockingTable.READ_UN_COMMITED). 
-	 */
-	private void update() {
-		for(int tid : ids_to_update) {
-			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
-			table.update(tid,task,new_value);
+
+	private void undo() {
+		for (int i = 0; i < beforeImages.size(); i++) {
+			table.restoreOldTupleValues(beforeImages.get(i), myWriteLocks.get(i));
 		}
-	}
-	
-	public String toString() {
-		return "Task "+task +" updating "+ ( (ids_to_update.length < 10 ) ? Arrays.toString(ids_to_update) : "["+ids_to_update[0]+", "+ids_to_update[1]+", "+ids_to_update[2]+", ... ");
+		releaseAll();
+		table.rolledBack(this);
 	}
 
 	@Override
 	public boolean rollback() {
-		if(isRolledBack() || comitted.get()) return false;
-		// Only this transaction's own thread calls rollback. The before image
-		// of every completed update is recorded before checking for cancellation.
-		for(int i=0;i<beforeImages.size();i++) {
-			this.table.restoreOldTupleValues(beforeImages.get(i), myWriteLocks.get(i));
-		}
-		// An acquired lock may not yet have a before image; still release it.
-		for(int tid : myWriteLocks) this.table.releaseWriteLock(tid, this);
-		myWriteLocks.clear();
-		beforeImages.clear();
-		while(!myReadLocks.isEmpty())
-			this.table.releaseReadLock(nextReadLockToRelease(), this);
-		table.rolledBack(this);
+		if (comitted.get()) return false;
+		undo();
 		return true;
+	}
+
+	private void update() {
+		for (int tid : ids_to_update) {
+			table.update(tid, task, table.rand.nextDouble() * table.maxValue);
+		}
+	}
+
+	public String toString() {
+		return "Task " + task + " updating " + ((ids_to_update.length < 10)
+				? Arrays.toString(ids_to_update)
+				: "[" + ids_to_update[0] + ", " + ids_to_update[1] + ", " + ids_to_update[2] + ", ... ");
 	}
 }
