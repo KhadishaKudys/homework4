@@ -2,6 +2,7 @@ package adb_homework_4;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -29,8 +30,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class Writer extends Transaction  {
 	final int task;
 
-	private static final long WAIT_TIME_MS =
+	private static final long FIXED_WAIT_MS =
 			Long.parseLong(System.getenv().getOrDefault("WAIT_TIME_MS", "100"));
+
+	private static final WaitingStrategy WAIT_STRATEGY =
+			getWaitingStrategy(System.getenv().get("WAIT_STRATEGY"));
+
 	/**
 	 * Contains the id's of the tuples that shall be updated.
 	 * (1) The id's must not be ordered. 
@@ -112,7 +117,34 @@ public class Writer extends Transaction  {
 		update_read_commited();
 	}
 
+	private enum WaitingStrategy {
+		FIXED,
+		EXPONENTIAL,
+		RANDOMIZED
+	}
+
+	private static WaitingStrategy getWaitingStrategy(String value) {
+		return WaitingStrategy.valueOf(value.toUpperCase());
+	}
+
+	private static long getWaitTimeMs(int attempt) {
+		return switch (WAIT_STRATEGY) {
+			case FIXED -> FIXED_WAIT_MS;
+			case RANDOMIZED -> ThreadLocalRandom.current()
+					.nextLong(50, 500 + 1);
+			case EXPONENTIAL -> {
+				long wait = 50;
+				for (int i = 0; i < attempt && wait < 500; i++) {
+					wait = Math.min(wait * 2, 500);
+				}
+				yield wait;
+			}
+		};
+	}
+
 	void update_read_commited() {
+		int attempt = 0;
+
 		// 1: Acquire all write locks and keep trying until successful
 		while (true) {
 			checkAbort();
@@ -137,7 +169,9 @@ public class Writer extends Transaction  {
 
 			// Backoff mechanic to wait before retrying
 			try {
-				Thread.sleep(WAIT_TIME_MS);
+				final var ms = getWaitTimeMs(attempt++);
+				System.out.println("Task " + task + " using " + WAIT_STRATEGY.toString() + ": is waiting for " + ms + " ms");
+				Thread.sleep(ms);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				throw new Transaction.AbortException();
