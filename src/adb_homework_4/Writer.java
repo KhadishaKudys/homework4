@@ -2,6 +2,7 @@ package adb_homework_4;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -28,6 +29,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Writer extends Transaction  {
 	final int task;
+
+	private static final long FIXED_WAIT_MS =
+			Long.parseLong(System.getenv().getOrDefault("WAIT_TIME_MS", "100"));
+
+	private static final WaitingStrategy WAIT_STRATEGY =
+			getWaitingStrategy(System.getenv().get("WAIT_STRATEGY"));
+
 	/**
 	 * Contains the id's of the tuples that shall be updated.
 	 * (1) The id's must not be ordered. 
@@ -109,17 +117,82 @@ public class Writer extends Transaction  {
 		update_read_commited();
 	}
 
+	private enum WaitingStrategy {
+		FIXED,
+		EXPONENTIAL,
+		RANDOMIZED
+	}
+
+	private static WaitingStrategy getWaitingStrategy(String value) {
+		return WaitingStrategy.valueOf(value.toUpperCase());
+	}
+
+	private static long getWaitTimeMs(int attempt) {
+		return switch (WAIT_STRATEGY) {
+			case FIXED -> FIXED_WAIT_MS;
+			case RANDOMIZED -> ThreadLocalRandom.current()
+					.nextLong(50, 500 + 1);
+			case EXPONENTIAL -> {
+				long wait = 50;
+				for (int i = 0; i < attempt && wait < 500; i++) {
+					wait = Math.min(wait * 2, 500);
+				}
+				yield wait;
+			}
+		};
+	}
+
 	void update_read_commited() {
-		for(int tid : ids_to_update) {
-			table.getWriteLock(tid, this);
+		int attempt = 0;
+
+		// 1: Acquire all write locks and keep trying until successful
+		while (true) {
 			checkAbort();
-			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
-			beforeImages.add(table.update(tid,task,new_value));
+			boolean allLocksAcquired = true;
+
+			for (int tid : ids_to_update) {
+				if (!table.tryGetWriteLock(tid, this)) {
+					allLocksAcquired = false;
+					break;
+				}
+			}
+
+			if (allLocksAcquired) {
+				break;
+			}
+
+			// 2: If any lock is unavailable, release all acquired locks, wait, and try again.
+			for (int tid : new ArrayList<>(myWriteLocks)) {
+				table.releaseWriteLock(tid, this);
+			}
+			myWriteLocks.clear();
+
+			// Backoff mechanic to wait before retrying
+			try {
+				final var ms = getWaitTimeMs(attempt++);
+				System.out.println("Task " + task + " using " + WAIT_STRATEGY.toString() + ": is waiting for " + ms + " ms");
+				Thread.sleep(ms);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new Transaction.AbortException();
+			}
 		}
-		table.finishTransaction(this);	// Needs to done before first lock is released
-		for(int tid : ids_to_update) {
+
+		// 3: Once all locks are acquired, set updated value
+		for (int tid : ids_to_update) {
+			checkAbort();
+
+			double new_value = table.rand.nextDouble() * table.maxValue;
+			beforeImages.add(table.update(tid, task, new_value));
+		}
+
+		// 3: Mark finished, release all write locks, and clear the saved old values
+		table.finishTransaction(this);
+
+		for (int tid : ids_to_update) {
 			table.releaseWriteLock(tid, this);
 		}
+
 		myWriteLocks.clear();
 		beforeImages.clear();
 	}

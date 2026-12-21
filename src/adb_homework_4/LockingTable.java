@@ -106,6 +106,15 @@ public class LockingTable {
 		this(isolation_level, Strategy.BASELINE, 5*THOUSAND*THOUSAND);
 	}
 
+	public boolean tryGetWriteLock(int tid, Transaction t) {
+		if (rowLocks[tid].tryAcquire(numTasks)) {
+			t.writeLockGranted(tid);
+			return true;
+		}
+
+		return false;
+	}
+
 	public LockingTable(final int isolation_level, Strategy strategy, int rows){
 		if(numTasks < 1 || numQueriesPerTask < 1 || numQueriesPerTask > rows)
 			throw new IllegalArgumentException("Invalid workload");
@@ -205,7 +214,7 @@ public class LockingTable {
 		
 		//Create DB
 		if(args.length > 0) isolation_level = Integer.parseInt(args[0]);
-		Strategy strategy = args.length > 1 ? Strategy.valueOf(args[1]) : Strategy.BASELINE;
+		Strategy strategy = Strategy.BASELINE;
 		if(args.length > 2) numTasks = Integer.parseInt(args[2]);
 		if(args.length > 3) numQueriesPerTask = Integer.parseInt(args[3]);
 		int rows = args.length > 4 ? Integer.parseInt(args[4]) : 5*THOUSAND*THOUSAND;
